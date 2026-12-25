@@ -1,0 +1,6 @@
+{
+  "name": "Cutframe",
+  "description": "AI video clipping platform that turns long-form videos into captioned vertical shorts for TikTok, YouTube Shorts, Instagram Reels, and Facebook Reels.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
