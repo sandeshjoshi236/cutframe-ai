@@ -22,6 +22,8 @@ interface AccountCapabilities {
   supabaseStorageConfigured: boolean;
   missingSupabaseVars: string[];
   geminiConfigured: boolean;
+  firebaseAdminPrivilegedConfigured?: boolean;
+  youtubeApiConfigured?: boolean;
 }
 
 interface AuthContextValue {
@@ -54,6 +56,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     supabaseStorageConfigured: true,
     missingSupabaseVars: [],
     geminiConfigured: true,
+    firebaseAdminPrivilegedConfigured: false,
+    youtubeApiConfigured: false,
   });
   const [loading, setLoading] = useState(true);
   const [accountError, setAccountError] = useState<string | null>(null);
@@ -72,8 +76,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     try {
       const res = await authFetch('/api/me');
       if (!res.ok) {
-        const data = (await res.json().catch(() => ({}))) as { error?: string };
-        throw new Error(data.error || 'Could not load account profile.');
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        if (ct.includes('application/json')) {
+          const data = (await res.json().catch(() => ({}))) as { error?: string };
+          throw new Error(data.error || `Could not load account profile (HTTP ${res.status}).`);
+        }
+        throw new Error(
+          res.status === 404
+            ? 'Backend endpoint /api/me was not found (HTTP 404). Make sure the Cutframe API is deployed.'
+            : `Could not load account profile (HTTP ${res.status}).`,
+        );
       }
       const data = await res.json();
       setProfile(data.profile ?? null);

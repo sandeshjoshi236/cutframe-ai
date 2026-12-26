@@ -6,21 +6,35 @@ import path from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 
-// Ephemeral local scratch space used strictly during chunk assembly, FFmpeg processing, and ZIP streaming.
+// Ephemeral local scratch space used strictly during FFmpeg processing, chunk assembly, and ZIP streaming.
 // All permanent media is stored inside the private Supabase Storage bucket.
 export const SCRATCH_ROOT = path.resolve(os.tmpdir(), 'cutframe-scratch');
 export const CHUNKS_DIR = path.join(SCRATCH_ROOT, 'chunks');
 export const TMP_DIR = path.join(SCRATCH_ROOT, 'tmp');
 
-const REQUIRED_ENV_VARS = [
-  'SUPABASE_URL',
-  'SUPABASE_PUBLISHABLE_KEY',
-  'SUPABASE_SECRET_KEY',
-  'SUPABASE_BUCKET',
-] as const;
+const REQUIRED_SERVER_ENV_VARS = ['SUPABASE_URL', 'SUPABASE_SECRET_KEY'] as const;
+const DEFAULT_BUCKET = 'videos';
 
 let cachedClient: SupabaseClient | null = null;
 let cachedSignature = '';
+
+const EXT_TO_MIME: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
+  '.webm': 'video/webm',
+  '.mkv': 'video/x-matroska',
+  '.m4v': 'video/x-m4v',
+};
+
+export function resolveCanonicalVideoMimeType(filename: string, rawMimeType?: string | null): string {
+  const cleanMime = (rawMimeType || '').split(';')[0].trim().toLowerCase();
+  if (cleanMime.startsWith('video/')) {
+    if (cleanMime === 'video/matroska') return 'video/x-matroska';
+    return cleanMime;
+  }
+  const ext = path.extname(filename).toLowerCase();
+  return EXT_TO_MIME[ext] ?? 'video/mp4';
+}
 
 export function ensureScratchDirs(): void {
   fs.mkdirSync(SCRATCH_ROOT, { recursive: true });
@@ -29,7 +43,7 @@ export function ensureScratchDirs(): void {
 }
 
 export function getMissingSupabaseVars(): string[] {
-  return REQUIRED_ENV_VARS.filter((name) => {
+  return REQUIRED_SERVER_ENV_VARS.filter((name) => {
     const val = process.env[name]?.trim();
     return !val;
   });
@@ -40,28 +54,22 @@ export function isSupabaseStorageConfigured(): boolean {
 }
 
 export function getSupabaseBucket(): string {
-  const bucket = process.env['SUPABASE_BUCKET']?.trim();
-  if (!bucket) {
-    throw new Error(
-      'SUPABASE_BUCKET is not configured. Set SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, SUPABASE_SECRET_KEY, and SUPABASE_BUCKET in Settings > Secrets.',
-    );
-  }
-  return bucket;
+  return process.env['SUPABASE_BUCKET']?.trim() || DEFAULT_BUCKET;
 }
 
 function getSupabaseConfig(): { url: string; secretKey: string; bucket: string } {
   const missing = getMissingSupabaseVars();
   if (missing.length > 0) {
     throw new Error(
-      `Supabase Storage is not configured. Missing environment variable(s): ${missing.join(', ')}.`,
+      `Supabase Storage is not configured. Missing server environment variable(s): ${missing.join(', ')}.`,
     );
   }
   const url = process.env['SUPABASE_URL']!.trim().replace(/\/+$/, '');
   const secretKey = process.env['SUPABASE_SECRET_KEY']!.trim();
-  const bucket = process.env['SUPABASE_BUCKET']!.trim();
+  const bucket = getSupabaseBucket();
 
   if (!url.startsWith('https://') && !url.startsWith('http://')) {
-    throw new Error('SUPABASE_URL must be a valid http(s) URL.');
+    throw new Error('SUPABASE_URL must be a valid http(s) URL (for example, https://<project-ref>.supabase.co).');
   }
 
   return { url, secretKey, bucket };
@@ -80,6 +88,75 @@ export function getSupabaseAdmin(): SupabaseClient {
     cachedSignature = sig;
   }
   return cachedClient;
+}
+
+export function formatSupabaseErrorMessage(rawMessage: string, bucket: string, url?: string): string {
+  const lower = rawMessage.toLowerCase();
+  if (lower.includes('bucket not found') || lower.includes('no such bucket')) {
+    return `Supabase Storage bucket "${bucket}" was not found. Create a private bucket named "${bucket}" in Supabase Storage.`;
+  }
+  if (lower.includes('invalid compact jws') || lower.includes('invalid api key') || lower.includes('unauthorized') || lower.includes('jwt')) {
+    return 'Supabase Storage rejected SUPABASE_SECRET_KEY. Verify it is the server-side secret / service_role key for this Supabase project.';
+  }
+  if (lower.includes('row-level security') || lower.includes('not authorized') || lower.includes('permission')) {
+    return `Supabase Storage denied access to bucket "${bucket}". Ensure SUPABASE_SECRET_KEY is your server-side service_role/secret key (not the publishable/anon key).`;
+  }
+  if (lower.includes('maximum allowed size') || lower.includes('payload too large') || lower.includes('entity too large')) {
+    return `File exceeds the maximum upload size configured on your Supabase Storage bucket "${bucket}". Raise the bucket file size limit in Supabase Dashboard → Storage → ${bucket} → Settings.`;
+  }
+  if (lower.includes('fetch failed') || lower.includes('enotfound') || lower.includes('econnrefused')) {
+    let host = 'Supabase';
+    try {
+      if (url) host = new URL(url).host;
+    } catch {
+      // ignore
+    }
+    return `Could not reach Supabase Storage at ${host}. Check SUPABASE_URL and network access.`;
+  }
+  return rawMessage;
+}
+
+export async function verifySupabaseBucketAccess(): Promise<{
+  ok: boolean;
+  bucket: string;
+  isPublic?: boolean;
+  fileSizeLimitBytes?: number | null;
+  error?: string;
+}> {
+  const { url, bucket } = getSupabaseConfig();
+  const supabase = getSupabaseAdmin();
+
+  try {
+    const { data, error } = await supabase.storage.getBucket(bucket);
+    if (!error && data) {
+      return {
+        ok: true,
+        bucket: data.name,
+        isPublic: data.public,
+        fileSizeLimitBytes: data.file_size_limit ?? null,
+      };
+    }
+
+    // Some scoped Supabase keys allow object operations even when getBucket is restricted.
+    const { error: listErr } = await supabase.storage.from(bucket).list('', { limit: 1 });
+    if (!listErr) {
+      return { ok: true, bucket };
+    }
+
+    const msg = error?.message || listErr.message || 'Unable to access Supabase Storage bucket.';
+    return {
+      ok: false,
+      bucket,
+      error: formatSupabaseErrorMessage(msg, bucket, url),
+    };
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : 'Unable to reach Supabase Storage.';
+    return {
+      ok: false,
+      bucket,
+      error: formatSupabaseErrorMessage(raw, bucket, url),
+    };
+  }
 }
 
 export function sanitizeStorageKey(storageKey: string): string {
@@ -133,6 +210,93 @@ export function safeRemoveDir(dirPath: string | null | undefined): void {
 }
 
 /**
+ * Generates a short-lived signed upload URL so browsers upload videos directly to private Supabase Storage
+ * without hitting serverless body-size limits (such as Vercel's 4.5 MB cap) or exposing secret keys.
+ */
+export async function createSignedUploadUrlForKey(storageKey: string): Promise<{
+  signedUrl: string;
+  token: string;
+  path: string;
+  bucket: string;
+}> {
+  const cleanKey = sanitizeStorageKey(storageKey);
+  const { url, bucket } = getSupabaseConfig();
+  const supabase = getSupabaseAdmin();
+
+  const { data, error } = await supabase.storage
+    .from(bucket)
+    .createSignedUploadUrl(cleanKey, { upsert: true });
+
+  if (error || !data?.signedUrl || !data?.token) {
+    const rawMsg = error?.message || 'Supabase did not return a signed upload URL.';
+    throw new Error(formatSupabaseErrorMessage(rawMsg, bucket, url));
+  }
+
+  return {
+    signedUrl: data.signedUrl,
+    token: data.token,
+    path: data.path || cleanKey,
+    bucket,
+  };
+}
+
+/**
+ * Verifies that an uploaded object actually exists inside the private Supabase Storage bucket
+ * and returns its recorded byte size and MIME type when available.
+ */
+export async function verifySupabaseObjectExists(storageKey: string): Promise<{
+  exists: boolean;
+  sizeBytes?: number;
+  contentType?: string;
+}> {
+  const cleanKey = sanitizeStorageKey(storageKey);
+  const { bucket } = getSupabaseConfig();
+  const supabase = getSupabaseAdmin();
+
+  const dir = path.posix.dirname(cleanKey);
+  const filename = path.posix.basename(cleanKey);
+  const { data: items, error } = await supabase.storage
+    .from(bucket)
+    .list(dir === '.' ? '' : dir, { limit: 100, search: filename });
+
+  if (!error && Array.isArray(items)) {
+    const match = items.find((item) => item.name === filename);
+    if (match) {
+      const meta = match.metadata as { size?: number; mimetype?: string } | null | undefined;
+      return {
+        exists: true,
+        sizeBytes: typeof meta?.size === 'number' ? meta.size : undefined,
+        contentType: typeof meta?.mimetype === 'string' ? meta.mimetype : undefined,
+      };
+    }
+  }
+
+  // Fallback: verify directly via HEAD against a short-lived signed read URL
+  const { data: signed, error: signErr } = await supabase.storage
+    .from(bucket)
+    .createSignedUrl(cleanKey, 60);
+  if (signErr || !signed?.signedUrl) {
+    return { exists: false };
+  }
+
+  try {
+    const headRes = await fetch(signed.signedUrl, { method: 'HEAD' });
+    if (!headRes.ok) {
+      return { exists: false };
+    }
+    const len = headRes.headers.get('content-length');
+    const ct = headRes.headers.get('content-type');
+    return {
+      exists: true,
+      sizeBytes: len && /^\d+$/.test(len) ? Number(len) : undefined,
+      contentType: ct ? ct.split(';')[0].trim() : undefined,
+    };
+  } catch {
+    return { exists: false };
+  }
+}
+
+/**
  * Streams a local file directly to the private Supabase Storage bucket without buffering large files in RAM.
  */
 export async function uploadFileToSupabase(
@@ -144,7 +308,6 @@ export async function uploadFileToSupabase(
   const { url, secretKey, bucket } = getSupabaseConfig();
   const stat = fs.statSync(localFilePath);
 
-  // Small files use the official SDK directly; large videos stream via authenticated PUT so RAM stays flat.
   if (stat.size <= 24 * 1024 * 1024) {
     const supabase = getSupabaseAdmin();
     const buffer = await fs.promises.readFile(localFilePath);
@@ -153,7 +316,7 @@ export async function uploadFileToSupabase(
       upsert: true,
     });
     if (error) {
-      throw new Error(`Supabase Storage upload failed: ${error.message}`);
+      throw new Error(formatSupabaseErrorMessage(`Supabase Storage upload failed: ${error.message}`, bucket, url));
     }
     return cleanKey;
   }
@@ -182,7 +345,11 @@ export async function uploadFileToSupabase(
   if (!response.ok) {
     const errText = await response.text().catch(() => '');
     throw new Error(
-      `Supabase Storage upload failed (${response.status}): ${errText || response.statusText}`,
+      formatSupabaseErrorMessage(
+        `Supabase Storage upload failed (${response.status}): ${errText || response.statusText}`,
+        bucket,
+        url,
+      ),
     );
   }
 

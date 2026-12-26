@@ -363,15 +363,10 @@ export function Dashboard({
       <span className="font-mono">
         {(capabilities.missingSupabaseVars.length
           ? capabilities.missingSupabaseVars
-          : [
-              'SUPABASE_URL',
-              'SUPABASE_PUBLISHABLE_KEY',
-              'SUPABASE_SECRET_KEY',
-              'SUPABASE_BUCKET',
-            ]
+          : ['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'SUPABASE_BUCKET']
         ).join(', ')}
       </span>{' '}
-      in Settings &gt; Secrets (private bucket <span className="font-mono">videos</span>).
+      in your server environment variables (private bucket <span className="font-mono">videos</span>).
     </div>
   );
 

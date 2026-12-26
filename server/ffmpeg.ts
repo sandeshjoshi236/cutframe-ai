@@ -78,6 +78,40 @@ export async function probeVideo(filePath: string): Promise<VideoMetadata> {
   };
 }
 
+export async function isFfprobeAvailable(): Promise<boolean> {
+  try {
+    await execFileAsync('ffprobe', ['-version'], { timeout: 5000 });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function probeVideoIfAvailable(
+  fileOrUrl: string,
+  fallback?: Partial<VideoMetadata>,
+): Promise<VideoMetadata> {
+  const available = await isFfprobeAvailable();
+  if (!available) {
+    return {
+      durationSec: Number.isFinite(fallback?.durationSec) && (fallback?.durationSec ?? 0) > 0
+        ? Math.round((fallback!.durationSec as number) * 100) / 100
+        : 0,
+      width: Number.isFinite(fallback?.width) && (fallback?.width ?? 0) > 0
+        ? Math.round(fallback!.width as number)
+        : 0,
+      height: Number.isFinite(fallback?.height) && (fallback?.height ?? 0) > 0
+        ? Math.round(fallback!.height as number)
+        : 0,
+      fps: Number.isFinite(fallback?.fps) && (fallback?.fps ?? 0) > 0
+        ? Math.round((fallback!.fps as number) * 100) / 100
+        : 30,
+      hasAudio: fallback?.hasAudio ?? true,
+    };
+  }
+  return probeVideo(fileOrUrl);
+}
+
 export async function extractAudioForTranscription(
   videoPath: string,
   outAudioPath: string,

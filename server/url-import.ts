@@ -41,6 +41,14 @@ export interface UrlInspectResult {
   sizeBytes?: number | null;
   mimeType?: string | null;
   filename?: string;
+  videoId?: string;
+  embedUrl?: string;
+  youtubeApiConfigured?: boolean;
+  metadataNote?: string;
+}
+
+export function isYouTubeApiConfigured(): boolean {
+  return Boolean(process.env['YOUTUBE_API_KEY']?.trim());
 }
 
 export interface DownloadResult {
@@ -125,15 +133,22 @@ export function isPrivateOrReservedIp(rawIp: string): boolean {
 }
 
 export function parseSafeHttpUrl(rawUrl: string): URL {
-  const trimmed = rawUrl.trim();
+  let trimmed = rawUrl.trim();
   if (!trimmed || trimmed.length > 2048) {
     throw new Error('Please enter a valid video URL.');
+  }
+  // Auto-prepend https:// when users paste bare domains like youtube.com/watch?v=... or youtu.be/...
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed)) {
+    if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed) && !/^localhost:/i.test(trimmed)) {
+      throw new Error('Only http:// and https:// video links are allowed.');
+    }
+    trimmed = `https://${trimmed}`;
   }
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error('Invalid URL format. Include https:// at the start of the link.');
+    throw new Error('Invalid URL format. Example: https://example.com/video.mp4 or https://youtu.be/VIDEO_ID.');
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error('Only http:// and https:// video links are allowed.');
@@ -301,13 +316,15 @@ export function extractYouTubeVideoId(url: URL): string | null {
     host === 'youtube.com' ||
     host === 'www.youtube.com' ||
     host === 'm.youtube.com' ||
-    host === 'music.youtube.com'
+    host === 'music.youtube.com' ||
+    host === 'youtube-nocookie.com' ||
+    host === 'www.youtube-nocookie.com'
   ) {
-    if (url.pathname === '/watch') {
+    if (url.pathname === '/watch' || url.pathname === '/watch/') {
       const v = url.searchParams.get('v') ?? '';
       return /^[A-Za-z0-9_-]{11}$/.test(v) ? v : null;
     }
-    const match = url.pathname.match(/^\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{11})/);
+    const match = url.pathname.match(/^\/(?:shorts|embed|live|v)\/([A-Za-z0-9_-]{11})(?:\/|$)/);
     if (match) return match[1];
   }
   return null;
@@ -350,10 +367,13 @@ function extFromContentTypeOrUrl(contentType: string, urlStr: string): string {
   const lowerCt = contentType.toLowerCase().split(';')[0].trim();
   const map: Record<string, string> = {
     'video/mp4': '.mp4',
+    'video/mp4v-es': '.mp4',
     'video/quicktime': '.mov',
     'video/webm': '.webm',
     'video/x-matroska': '.mkv',
+    'video/matroska': '.mkv',
     'video/x-m4v': '.m4v',
+    'video/m4v': '.m4v',
     'video/mpeg': '.mp4',
   };
   if (map[lowerCt]) return map[lowerCt];
@@ -438,13 +458,14 @@ async function fetchYouTubeMetadata(videoId: string, canonicalUrl: string): Prom
   let durationSec: number | null = null;
   let lookupWarning: string | undefined;
 
+  let oembedStatus = 0;
   try {
     const { res } = await fetchWithValidatedRedirects(oembedUrl, {
       method: 'GET',
       timeoutMs: INSPECT_TIMEOUT_MS,
     });
-    const status = res.statusCode ?? 0;
-    if (status >= 200 && status < 300) {
+    oembedStatus = res.statusCode ?? 0;
+    if (oembedStatus >= 200 && oembedStatus < 300) {
       const text = await readStreamText(res);
       const data = JSON.parse(text) as {
         title?: string;
@@ -457,17 +478,23 @@ async function fetchYouTubeMetadata(videoId: string, canonicalUrl: string): Prom
       if (safeThumb) thumbnailUrl = safeThumb;
     } else {
       res.resume();
-      if (status === 401 || status === 403 || status === 404) {
+      if (oembedStatus === 404) {
         lookupWarning =
-          'This YouTube video appears to be private, deleted, or restricted from external access.';
+          'This YouTube video could not be found (it may be private, unlisted, or deleted).';
+      } else if (oembedStatus === 401 || oembedStatus === 403) {
+        lookupWarning =
+          'This YouTube video restricts external embedding or preview access.';
       }
     }
   } catch {
     // Non-fatal: still return honest YouTube policy message below
   }
 
-  // Optional enrichment strictly when YOUTUBE_API_KEY is already configured in the environment
+  // Optional enrichment strictly when YOUTUBE_API_KEY is configured in the environment
   const ytApiKey = process.env['YOUTUBE_API_KEY']?.trim();
+  let youtubeApiConfigured = Boolean(ytApiKey);
+  let metadataNote: string | undefined;
+
   if (ytApiKey) {
     try {
       const apiUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails&id=${encodeURIComponent(
@@ -493,25 +520,39 @@ async function fetchYouTubeMetadata(videoId: string, canonicalUrl: string): Prom
         }
       } else {
         res.resume();
+        metadataNote =
+          'Extended YouTube Data API metadata could not be loaded. Check that YOUTUBE_API_KEY is valid and has YouTube Data API v3 enabled.';
       }
     } catch {
-      // Optional metadata enrichment failure should never break inspect
+      metadataNote =
+        'Extended YouTube Data API metadata is temporarily unavailable. Basic preview metadata was loaded via YouTube oEmbed.';
     }
+  } else {
+    youtubeApiConfigured = false;
+    metadataNote =
+      'Extended YouTube Data API features (such as video duration) are disabled until YOUTUBE_API_KEY is configured.';
   }
 
   const baseReason =
-    'YouTube’s terms do not permit automated server-side downloads from public URLs. To clip your own video, download the MP4 from YouTube Studio and use the Upload Video tab, or paste a direct authorized MP4/MOV/WebM link.';
+    'Metadata preview loaded — the video file has NOT been downloaded. YouTube’s terms do not permit automated server-side downloads from public URLs. To clip your own video, download the MP4 from YouTube Studio and use Upload Video, or paste a direct authorized MP4/MOV/WebM/MKV/M4V link.';
 
   return {
     sourceType: 'youtube',
     normalizedUrl: canonicalUrl,
     canImport: false,
     reason: lookupWarning ? `${lookupWarning} ${baseReason}` : baseReason,
-    providerLabel: 'YouTube (Metadata preview)',
+    providerLabel: 'YouTube (Metadata preview only)',
     title,
     author,
     thumbnailUrl,
     durationSec,
+    videoId,
+    embedUrl:
+      oembedStatus === 401 || oembedStatus === 403 || oembedStatus === 404
+        ? undefined
+        : `https://www.youtube-nocookie.com/embed/${videoId}`,
+    youtubeApiConfigured,
+    metadataNote,
   };
 }
 
